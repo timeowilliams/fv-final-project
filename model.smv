@@ -1,0 +1,240 @@
+MODULE main
+
+DEFINE
+    MAX_INFERENCE_TIME := 15;
+    MAX_TRANSMIT_TIME  := 10;
+    MAX_FRAME_AGE      := 20;
+    MAX_RETRIES        := 3;
+
+VAR
+    -- High-level pipeline state
+    state : {idle, capture, inference, format, transmit, ack_wait, error};
+
+    -- Environment / mode selector (used for experiments)
+    mode  : {ideal, lossy};
+
+        -- Timing and counters
+        frame_age       : 0..MAX_FRAME_AGE;
+        inference_timer : 0..MAX_INFERENCE_TIME;
+        transmit_timer  : 0..MAX_TRANSMIT_TIME;
+        retry_counter   : 0..MAX_RETRIES;
+
+        -- Inputs / environment events
+        frame_captured      : boolean;
+        vqa_ready           : boolean;
+        net_available       : boolean;
+        ack_received        : boolean;
+
+        -- Fault / corruption flags
+        corrupted_frame     : boolean;
+        malformed_response  : boolean;
+        dropped_message     : boolean;
+
+DEFINE
+    request_in_flight := state != idle & state != error;
+
+ASSIGN
+    -------------------------
+    -- Initial conditions
+    -------------------------
+    init(state)            := idle;
+    init(mode)             := ideal; -- change to lossy in model_lossy.smv
+    init(frame_age)        := 0;
+    init(inference_timer)  := 0;
+    init(transmit_timer)   := 0;
+    init(retry_counter)    := 0;
+
+    init(frame_captured)   := FALSE;
+    init(vqa_ready)        := FALSE;
+    init(net_available)    := TRUE;
+    init(ack_received)     := FALSE;
+
+    init(corrupted_frame)  := FALSE;
+    init(malformed_response) := FALSE;
+    init(dropped_message)  := FALSE;
+
+    -------------------------
+    -- Next-state for STATE
+    -------------------------
+    next(state) :=
+        case
+            ---------------- idle ----------------
+            state = idle &
+            frame_captured : capture;
+
+            state = idle : idle;
+
+            ---------------- capture -------------
+            state = capture &
+            !corrupted_frame : inference;
+
+            state = capture &
+            corrupted_frame : error;
+
+            ---------------- inference -----------
+            -- VQA finishes in time
+            state = inference &
+            vqa_ready &
+            inference_timer < MAX_INFERENCE_TIME : format;
+
+            -- inference timeout
+            state = inference &
+            !vqa_ready &
+            inference_timer >= MAX_INFERENCE_TIME : error;
+
+            -- still running
+            state = inference : inference;
+
+            ---------------- format --------------
+            state = format &
+            !malformed_response : transmit;
+
+            state = format &
+            malformed_response : error;
+
+            ---------------- transmit ------------
+            state = transmit &
+            net_available &
+            !dropped_message : ack_wait;
+
+            state = transmit &
+            net_available &
+            dropped_message &
+            retry_counter < MAX_RETRIES : transmit; -- retry
+
+            state = transmit &
+            net_available &
+            dropped_message &
+            retry_counter >= MAX_RETRIES : error;
+
+            -- network down: stay and keep waiting
+            state = transmit &
+            !net_available : transmit;
+
+            ---------------- ack_wait ------------
+            state = ack_wait &
+            ack_received : idle;
+
+            state = ack_wait &
+            !ack_received &
+            retry_counter < MAX_RETRIES : transmit;
+
+            state = ack_wait &
+            !ack_received &
+            retry_counter >= MAX_RETRIES : error;
+
+            ---------------- error ---------------
+            state = error : idle; -- simple recovery: reset to idle
+
+            TRUE : state;
+        esac;
+
+    -------------------------
+    -- Timers and counters
+    -------------------------
+    next(frame_age) :=
+        case
+            state = capture : 0;
+            state in {inference, format, transmit, ack_wait} &
+            frame_age < MAX_FRAME_AGE : frame_age + 1;
+            state = idle | state = error : 0;
+            TRUE : frame_age;
+        esac;
+
+    next(inference_timer) :=
+        case
+            state = inference &
+            inference_timer < MAX_INFERENCE_TIME : inference_timer + 1;
+            state != inference : 0;
+            TRUE : inference_timer;
+        esac;
+
+    next(transmit_timer) :=
+        case
+            state = transmit &
+            transmit_timer < MAX_TRANSMIT_TIME : transmit_timer + 1;
+            state != transmit : 0;
+            TRUE : transmit_timer;
+        esac;
+
+    next(retry_counter) :=
+        case
+            -- count retries on failed transmit or missing ack
+            state = transmit &
+            dropped_message &
+            retry_counter < MAX_RETRIES : retry_counter + 1;
+
+            state = ack_wait &
+            !ack_received &
+            retry_counter < MAX_RETRIES : retry_counter + 1;
+
+            state = idle | state = error : 0;
+            TRUE : retry_counter;
+        esac;
+
+    -------------------------
+    -- Environment / inputs
+    -- (nondeterministic, but constrained by mode)
+    -------------------------
+
+    next(frame_captured) :=
+        {TRUE, FALSE};
+
+    next(vqa_ready) :=
+        {TRUE, FALSE};
+
+    next(net_available) :=
+        case
+            mode = ideal : TRUE;
+            mode = lossy : {TRUE, FALSE};
+        esac;
+
+    next(ack_received) :=
+        {TRUE, FALSE};
+
+    next(corrupted_frame) :=
+        case
+            mode = ideal : FALSE;
+            mode = lossy : {TRUE, FALSE};
+        esac;
+
+    next(malformed_response) :=
+        case
+            mode = ideal : FALSE;
+            mode = lossy : {TRUE, FALSE};
+        esac;
+
+    next(dropped_message) :=
+        case
+            mode = ideal : FALSE;
+            mode = lossy : {TRUE, FALSE};
+        esac;
+
+    -- keep mode constant for a given experiment
+    next(mode) := mode;
+
+
+-----------------------------
+-- Properties (specs)
+-----------------------------
+
+-- 1) Safety: timers and age never overflow their max bounds
+INVARSPEC frame_age       <= MAX_FRAME_AGE;
+INVARSPEC inference_timer <= MAX_INFERENCE_TIME;
+INVARSPEC transmit_timer  <= MAX_TRANSMIT_TIME;
+INVARSPEC retry_counter   <= MAX_RETRIES;
+
+-- 2) Safety: we never accept a corrupted or malformed response as successful
+INVARSPEC !(state = idle & corrupted_frame);
+INVARSPEC !(state = idle & malformed_response);
+
+-- 3) Liveness: whenever a frame is captured,
+--    eventually we either return to idle or hit error (no deadlock).
+LTLSPEC G (frame_captured -> F (state = idle | state = error));
+
+-- 4) Liveness: once we start waiting for ack, we eventually
+--    either go back to idle or to error.
+LTLSPEC G (state = ack_wait -> F (state = idle | state = error));
+
+-- 5) Bounded retry: whenever we are transmitting, we never retry forever.
+LTLSPEC G (state = transmit -> F (state != transmit));

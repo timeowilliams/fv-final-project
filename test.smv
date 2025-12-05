@@ -1,0 +1,10 @@
+MODULE main
+VAR
+    x : 0..3;
+
+ASSIGN
+    init(x) := 0;
+    next(x) := (x + 1) mod 4;
+
+LTLSPEC
+    G F (x = 2);

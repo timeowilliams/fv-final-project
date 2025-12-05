@@ -1,0 +1,75 @@
+MODULE main
+VAR
+    mode           : {INIT, WAIT_FOR_MSG, VALIDATE, PROCESS, RETRY, FAIL_SAFE, COMPLETE};
+    msg_ok         : boolean;
+    msg_corrupted  : boolean;
+    timer          : 0..10;
+    retries        : 0..3;
+
+ASSIGN
+    init(mode) := INIT;
+    init(timer) := 10;
+    init(retries) := 0;
+
+    --------------------
+    -- Message corruption
+    --------------------
+    next(msg_corrupted) := case
+        mode = WAIT_FOR_MSG : {TRUE, FALSE}; 
+        TRUE : msg_corrupted;
+    esac;
+
+    next(msg_ok) := !msg_corrupted;
+
+    --------------------
+    -- Timer logic
+    --------------------
+    next(timer) := case
+        mode = PROCESS : timer - 1;
+        mode = RETRY   : 10;
+        TRUE           : timer;
+    esac;
+
+    --------------------
+    -- Retry counter
+    --------------------
+    next(retries) := case
+        mode = RETRY & retries < 3 : retries + 1;
+        mode = INIT                : 0;
+        TRUE                       : retries;
+    esac;
+
+    --------------------
+    -- Mode transitions
+    --------------------
+    next(mode) := case
+        mode = INIT : WAIT_FOR_MSG;
+
+        mode = WAIT_FOR_MSG : VALIDATE;
+
+        mode = VALIDATE & msg_ok         : PROCESS;
+        mode = VALIDATE & msg_corrupted  : RETRY;
+
+        mode = PROCESS & timer = 0       : COMPLETE;
+
+        mode = RETRY & retries < 3       : WAIT_FOR_MSG;
+        mode = RETRY & retries = 3       : FAIL_SAFE;
+
+        TRUE : mode;
+    esac;
+
+--------------------------
+-- PROPERTIES
+--------------------------
+
+-- 1. Safety: never process corrupted message
+SPEC AG !(mode = PROCESS & msg_corrupted)
+
+-- 2. Safety: retries never exceed limit
+SPEC AG (retries <= 3)
+
+-- 3. Liveness: valid message eventually leads to completion
+SPEC AG (msg_ok -> AF mode = COMPLETE)
+
+-- 4. Liveness: retry sequence eventually ends
+SPEC AG (mode = RETRY -> AF (mode = WAIT_FOR_MSG | mode = FAIL_SAFE))
